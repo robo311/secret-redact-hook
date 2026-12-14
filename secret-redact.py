@@ -132,9 +132,10 @@ def looks_like_code(v: str) -> bool:
 
 
 # ----------------------------------------------------------------- patterns
-GREP_PREFIX_RE = re.compile(r"^[^\s:]+[:-]\d+[:-]|^[^\s:]+:(?=\s)")
+# Prefixes before a `KEY: value` line: grep `file:12:` / `file-12-`, git hunk header `@@ ... @@ `.
+GREP_PREFIX_RE = re.compile(r"^[^\s:]+[:-]\d+[:-]|^[^\s:]+:(?=\s)|^@@ [^@]*@@ ?")
 LINE_KV_RE = re.compile(
-    r"^(?P<lead>\s*(?:-\s+)?(?:export\s+)?)"
+    r"^(?P<lead>[+-]?\s*(?:-\s+)?(?:export\s+)?)"   # optional +/- from git diff output
     r"(?P<kq>[\"']?)(?P<key>[A-Za-z_][A-Za-z0-9_.\-]*)(?P=kq)"
     r"(?P<sep>\s*:\s+|\s*:(?=[\"'])|\s*=(?!>)\s*)(?P<val>.*)$")
 INLINE_RE = re.compile(

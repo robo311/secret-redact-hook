@@ -275,6 +275,41 @@ class MoreFormats(unittest.TestCase):
                 "SIGNING_ALGORITHM: RS256\n")
         self.assertEqual(redact(text), text)
 
+    def test_git_diff_and_log_output(self):
+        # `git log -p` / `git diff`: changed lines start with "+" or "-",
+        # context lines with a space; old (rotated) secrets live in history.
+        diff = ("diff --git a/values.yaml b/values.yaml\n"
+                "--- a/values.yaml\n"
+                "+++ b/values.yaml\n"
+                "@@ -3,5 +3,5 @@ app:\n"
+                "     APP_ENV: \"prod\"\n"
+                "-    REDIS_PASS: Fake-Old-Bare-Pw1\n"
+                "+    REDIS_PASS: Fake-New-Bare-Pw2\n"
+                "+    API_TOKEN: tok_FAKEdiff1234567ABCD\n"
+                "     DB_PASSWORD: \"Fake-Context-Pw3\"\n"
+                "@@ -1,2 +1,2 @@ SMTP_PASSWORD: Fake-Hunk-Pw4\n"
+                "-DB_PASSWORD=Fake-Env-Old-Pw5\n"
+                "+DB_PASSWORD=Fake-Env-New-Pw6\n"
+                "+export STRIPE_API_KEY=sk_live_FAKE0123456789abcdWXYZ\n"
+                " APP_ENV=prod\n"
+                "+  - name: db\n"
+                "+    password: Fake-List-Pw7\n")
+        out = redact(diff)
+        for s in ("Fake-Old-Bare-Pw1", "Fake-New-Bare-Pw2", "tok_FAKEdiff1234567ABCD",
+                  "Fake-Context-Pw3", "Fake-Hunk-Pw4", "Fake-Env-Old-Pw5",
+                  "Fake-Env-New-Pw6", "sk_live_FAKE0123456789abcdWXYZ", "Fake-List-Pw7"):
+            self.assertNotIn(s, out)
+        for keep in ("+++ b/values.yaml", '     APP_ENV: "prod"', " APP_ENV=prod", "+  - name: db"):
+            self.assertIn(keep, out)
+        # Claude must still see which variable changed and how: diff markers and
+        # key names stay, only the values are replaced.
+        for keep in ("-    REDIS_PASS: ", "+    REDIS_PASS: ", "+    API_TOKEN: ",
+                     '     DB_PASSWORD: "', "@@ -1,2 +1,2 @@ SMTP_PASSWORD: ",
+                     "-DB_PASSWORD=", "+DB_PASSWORD=", "+export STRIPE_API_KEY=",
+                     "+    password: "):
+            self.assertIn(keep, out)
+        self.assertEqual(len(out.splitlines()), len(diff.splitlines()))
+
     def test_pgp_private_key_block(self):
         self.assertMasked("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFakeFakeFake\n"
                           "-----END PGP PRIVATE KEY BLOCK-----", "lQOYBFakeFakeFake")
