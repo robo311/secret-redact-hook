@@ -49,11 +49,13 @@ MIN_PARTIAL_LEN = 12   # below this, even key/token values are fully masked
 MIN_KNOWN_LEN = 6      # bare-value matching needs a value at least this long
 
 # ---------------------------------------------------------------- key names
-FULL_SEGS = {"password", "passwd", "pass", "pw", "passphrase", "private", "privatekey"}
+FULL_SEGS = {"password", "passwd", "pass", "pw", "passphrase", "private", "privatekey",
+             "cookie", "cookies", "mnemonic"}
 PARTIAL_SEGS = {
     "secret", "secrets", "token", "tokens", "key", "keys", "apikey", "apitoken",
     "credential", "credentials", "dsn", "salt", "accesskey", "secretkey",
     "authtoken", "accesstoken", "refreshtoken", "clientsecret", "webhooksecret",
+    "auth", "signing", "hmac", "seed", "pin", "otp", "totp", "hotp",
 }
 SAFE_SEGS = {"public"}
 EXCLUDED_KEYS = {"pwd", "oldpwd",   # shell working directory, not a password
@@ -102,7 +104,10 @@ def looks_like_credential(v: str) -> bool:
     """For key/token/secret keys: random-looking values only, not code identifiers.
     (Password-type keys skip this check and are always masked.)"""
     return not (len(v) < 6 or any(c.isspace() for c in v)
-                or re.fullmatch(r"[A-Z][A-Z0-9_]*", v)               # CONSTANT_NAME
+                or re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", v)        # plain URL (creds/webhooks
+                                                                     # are caught by shape rules)
+                or (re.fullmatch(r"[A-Z][A-Z0-9_]*", v)              # CONSTANT_NAME (base32
+                    and ("_" in v or not re.search(r"\d", v)))       #  seeds have digits, no _)
                 or re.fullmatch(r"[a-z][\w-]*(?:\.[\w-]+)+", v)      # i18n.dotted.key
                 or re.fullmatch(r"[A-Za-z_.-]*(?::[A-Za-z_.-]*)+", v)  # cache:prefix:
                 or re.fullmatch(r"[a-z]+(?:[-_][a-z]+)*_?", v)       # plain-words_
@@ -113,11 +118,17 @@ def should_mask(v: str, kind: str) -> bool:
     return not is_reference(v) and (kind == "full" or looks_like_credential(v))
 
 
+def effective_kind(v: str, kind: str) -> str:
+    """A `user:password` value (e.g. BASIC_AUTH) is a password: mask it fully."""
+    return "full" if re.fullmatch(r"[^\s:/@]+:[^\s:/@]+", v) else kind
+
+
 def looks_like_code(v: str) -> bool:
     """Unquoted values that are code, not config (identifiers, calls, types)."""
     return (any(c in v for c in "()[]{}$") or "->" in v or "::" in v
             or v.endswith((",", ";")) or v.lower() in TYPE_WORDS
-            or bool(CODE_PATH_RE.fullmatch(v)))
+            or bool(CODE_PATH_RE.fullmatch(v))
+            or bool(re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", v)))   # obj.prop paths
 
 
 # ----------------------------------------------------------------- patterns
@@ -131,7 +142,20 @@ INLINE_RE = re.compile(
     r"(?P<sep>\s*(?:=>|:|=)\s*)(?P<q>[\"'])(?P<inner>(?:\\.|(?!(?P=q)).)*)(?P=q)")
 QUOTED_RE = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:''|[^'])*'")
 BLOCK_RE = re.compile(r"^[|>][+-]?\d*\s*(?:#.*)?$")
-PEM_RE = re.compile(r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----.*?-----END[A-Z0-9 ]*PRIVATE KEY-----", re.S)
+PEM_RE = re.compile(r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?"
+                    r"-----END[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", re.S)   # PEM, OpenSSH, PGP
+# Connection strings (Azure Storage/Service Bus, ADO.NET) and Azure SAS signatures.
+CONN_RE = re.compile(r"(?i)(?<![\w])(AccountKey|SharedAccessKey|Password|Pwd)=([^;\"'\s]+)")
+SAS_RE = re.compile(r"([?&]sig=)([^&\s\"'<>]+)")
+# Webhook URLs: the path itself is the secret. (prefix kept, secret part masked)
+WEBHOOK_RES = [re.compile(p) for p in (
+    r"(https://hooks\.slack\.com/(?:services|workflows|triggers)/)([A-Za-z0-9/_-]+)",
+    r"(https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/)([0-9]+/[A-Za-z0-9_-]+)",
+    r"(https://[\w.-]+\.webhook\.office\.com/webhookb2/)([^\s\"'<>]+)",
+)]
+K8S_SECRET_RE = re.compile(r"^kind:\s*[\"']?Secret[\"']?\s*$", re.M)
+K8S_DATA_RE = re.compile(r"^(\s*)(?:data|stringData|binaryData)\s*:\s*$")
+K8S_CHILD_RE = re.compile(r"^(\s*[\"']?[\w.-]+[\"']?\s*:)(\s*)(.*)$")
 URL_CRED_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@'\"]+:)([^@\s/'\"]+)(?=@)")
 BEARER_RE = re.compile(r"(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=-]{16,})")
 # Lookbehind (?<![\w.-]) keeps prefixes from matching inside hostnames/slugs
@@ -140,10 +164,18 @@ _NB = r"(?<![\w.-])"
 SHAPE_RES = [re.compile(p) for p in (
     r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",   # JWT
     _NB + r"gh[pousr]_[A-Za-z0-9]{30,}", _NB + r"github_pat_[A-Za-z0-9_]{30,}",
-    _NB + r"glpat-[A-Za-z0-9_-]{20,}",
+    _NB + r"gl(?:pat|rt|dt|ptt|oas|soat|ft|imt|cbt)-[A-Za-z0-9_-]{20,}",          # GitLab
     _NB + r"sk-(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Z])(?:ant-|proj-)?[A-Za-z0-9_-]{20,}",
-    _NB + r"xox[abprs]-[A-Za-z0-9-]{10,}", r"\bAKIA[0-9A-Z]{16}\b",
-    r"\bAIza[0-9A-Za-z_-]{35}\b", _NB + r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    _NB + r"xox[abeprs]-[A-Za-z0-9-]{10,}", r"\bAKIA[0-9A-Z]{16}\b",               # Slack, AWS
+    r"\bAIza[0-9A-Za-z_-]{35}\b", _NB + r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",  # Google, Stripe
+    _NB + r"npm_[A-Za-z0-9]{30,}",                                                # npm
+    _NB + r"SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",                          # SendGrid
+    _NB + r"hf_[A-Za-z0-9]{30,}",                                                 # Hugging Face
+    _NB + r"GOCSPX-[A-Za-z0-9_-]{20,}",                                           # Google OAuth
+    _NB + r"shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}",                                  # Shopify
+    _NB + r"dckr_pat_[A-Za-z0-9_-]{20,}",                                         # Docker Hub
+    _NB + r"do[opr]_v1_[a-f0-9]{64}",                                             # DigitalOcean
+    _NB + r"ATATT[A-Za-z0-9_=-]{20,}",                                            # Atlassian
 )]
 CANDIDATE_RE = re.compile(r"[^\s\"'`,;()<>\[\]{}]{%d,}" % MIN_KNOWN_LEN)
 
@@ -174,11 +206,12 @@ class Redactor:
                 return val, False
             lead = val[: len(val) - len(val.lstrip())]
             quote = q.group(0)[0]
-            return lead + quote + self.sub(inner, kind) + quote + stripped[q.end():], False
+            return (lead + quote + self.sub(inner, effective_kind(inner, kind)) + quote
+                    + stripped[q.end():]), False
         bare = re.sub(r"\s+#.*$", "", stripped)
         if looks_like_code(bare) or not should_mask(bare, kind):
             return val, False
-        return val.replace(bare, self.sub(bare, kind), 1), False
+        return val.replace(bare, self.sub(bare, effective_kind(bare, kind)), 1), False
 
     def _line(self, line):
         """Key rules for one line. Returns (new_line, block_indent or None)."""
@@ -205,7 +238,53 @@ class Redactor:
         if not kind or not should_mask(inner, kind):
             return m.group(0)
         q = m.group("q")
-        return m.group(0)[: m.start("q") - m.start()] + q + self.sub(inner, kind) + q
+        return m.group(0)[: m.start("q") - m.start()] + q + self.sub(inner, effective_kind(inner, kind)) + q
+
+    def _k8s_secrets(self, text):
+        """Mask every value under data:/stringData:/binaryData: in `kind: Secret`
+        documents. Key names there are arbitrary, so name rules can't catch them."""
+        parts = re.split(r"(^---[^\n]*$)", text, flags=re.M)
+        for i, doc in enumerate(parts):
+            if not K8S_SECRET_RE.search(doc):
+                continue
+            out, block, child, deep = [], None, None, None
+            for line in doc.split("\n"):
+                indent = len(line) - len(line.lstrip())
+                if block is not None and line.strip() and indent <= block:
+                    block, child, deep = None, None, None
+                if block is None:
+                    m = K8S_DATA_RE.match(line)
+                    if m:
+                        block = len(m.group(1))
+                    out.append(line)
+                    continue
+                if not line.strip():
+                    out.append(line)
+                    continue
+                if child is None:
+                    child = indent
+                if indent > child:                       # block scalar continuation
+                    if deep:
+                        self.count += 1
+                        line = line[:indent] + f"{PH}>"
+                    out.append(line)
+                    continue
+                m = K8S_CHILD_RE.match(line)
+                if not m:
+                    out.append(line)
+                    continue
+                val = m.group(3)
+                stripped = re.sub(r"\s+#.*$", "", val.strip())
+                deep = bool(BLOCK_RE.match(stripped))
+                q = QUOTED_RE.fullmatch(stripped)
+                inner = q.group(0)[1:-1] if q else stripped
+                if deep or is_reference(inner):
+                    out.append(line)
+                    continue
+                masked = self.sub(inner, "full")
+                out.append(m.group(1) + m.group(2) + (q.group(0)[0] + masked + q.group(0)[0] if q else masked))
+            parts[i] = "\n".join(out)
+        return "".join(parts)
 
     def _pem(self, m):
         self.count += 1
@@ -216,6 +295,8 @@ class Redactor:
         if not text:
             return text
         text = PEM_RE.sub(self._pem, text)
+        if K8S_SECRET_RE.search(text):
+            text = self._k8s_secrets(text)
         out, block_indent = [], None
         for line in text.split("\n"):
             if block_indent is not None:
@@ -236,6 +317,11 @@ class Redactor:
             lambda m: m.group(0) if is_reference(m.group(2)) else m.group(1) + self.sub(m.group(2), "full"),
             text)
         text = BEARER_RE.sub(lambda m: m.group(1) + m.group(2) + self.sub(m.group(3), "partial"), text)
+        text = CONN_RE.sub(lambda m: m.group(0) if is_reference(m.group(2)) else m.group(1) + "=" + self.sub(
+            m.group(2), "full" if m.group(1).lower() in ("password", "pwd") else "partial"), text)
+        text = SAS_RE.sub(lambda m: m.group(1) + self.sub(m.group(2), "full"), text)
+        for rx in WEBHOOK_RES:
+            text = rx.sub(lambda m: m.group(1) + self.sub(m.group(2), "partial"), text)
         for rx in SHAPE_RES:
             text = rx.sub(lambda m: self.sub(m.group(0), "partial"), text)
         for value, kind in sorted(self.known.items(), key=lambda kv: -len(kv[0])):

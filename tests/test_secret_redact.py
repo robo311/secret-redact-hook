@@ -196,6 +196,107 @@ class KnownValues(unittest.TestCase):
             self.assertNotIn("prod", known)
 
 
+class MoreFormats(unittest.TestCase):
+    """Formats added after the first release. Fake tokens are concatenated so the
+    file itself never contains a full token-shaped string."""
+
+    def assertMasked(self, text, *secrets_):
+        out = redact(text)
+        for s in secrets_:
+            self.assertNotIn(s, out)
+        return out
+
+    def test_k8s_secret_data_and_stringdata(self):
+        b1, b2 = "YWRtaW5GYWtlVXNlcg==", "c2VjcmV0RmFrZVZhbHVlMTIz"
+        doc = ("apiVersion: v1\nkind: Secret\nmetadata:\n  name: app-secrets\n"
+               f"data:\n  username: {b1}\n  dbconn: \"{b2}\"\n"
+               "stringData:\n  plain: FakePlainValue42\n  templ: \"{{ .Values.x }}\"\n"
+               "type: Opaque\n")
+        out = self.assertMasked(doc, b1, b2, "FakePlainValue42")
+        self.assertIn("name: app-secrets", out)
+        self.assertIn("type: Opaque", out)
+        self.assertIn('templ: "{{ .Values.x }}"', out)
+
+    def test_k8s_configmap_in_same_file_untouched(self):
+        doc = ("kind: ConfigMap\ndata:\n  LOG_LEVEL: debug\n---\n"
+               "kind: Secret\ndata:\n  token: c2VjcmV0RmFrZVZhbHVlMTIz\n")
+        out = self.assertMasked(doc, "c2VjcmV0RmFrZVZhbHVlMTIz")
+        self.assertIn("LOG_LEVEL: debug", out)
+
+    def test_docker_config_auth(self):
+        a = "ZmFrZXVzZXI6ZmFrZXBhc3M5OQ=="
+        self.assertMasked('{"auths": {"registry.example.com": {"auth": "%s"}}}' % a, a)
+
+    def test_azure_connection_string_and_sas(self):
+        key, sig, pw = "FakeAcctKey0123456789abcdefXYZ==", "FakeSig0123456789abcdefABCDEF%3D", "FakeSqlPw-778899"
+        out = self.assertMasked(
+            "STORAGE_CONN: DefaultEndpointsProtocol=https;AccountName=demo;"
+            f"AccountKey={key};EndpointSuffix=core.windows.net\n"
+            f"https://demo.blob.core.windows.net/c?sv=2022-11-02&sig={sig}&se=x\n"
+            f"Server=db.example.com;User Id=app;Password={pw};\n", key, sig, pw)
+        self.assertIn("AccountName=demo", out)
+        self.assertIn("sv=2022-11-02", out)
+
+    def test_webhook_urls(self):
+        slack = "https://hooks.slack.com/services/" + "T0FAKE000/B0FAKE000/" + "FakeWebhookFake0000000000"
+        discord = "https://discord.com/api/webhooks/" + "123456789012345678/" + "FakeDiscordToken_0123456789abcdef"
+        teams = "https://example.webhook.office.com/webhookb2/" + "fake-0000-1111@fake-2222/IncomingWebhook/abc123/def456"
+        out = self.assertMasked(f"NOTIFY: {slack}\n{discord}\n{teams}\n",
+                                "FakeWebhookFake0000000000", "FakeDiscordToken_0123456789abcdef", "IncomingWebhook/abc123")
+        self.assertIn("https://hooks.slack.com/services/", out)
+
+    def test_new_key_names(self):
+        out = self.assertMasked(
+            "BASIC_AUTH: FakeUser:FakePass1234\n"
+            "WEBHOOK_SIGNING: FakeSigning0123456789ABC\n"
+            "HMAC_KEY_V2: FakeHmac0123456789abcDEF\n"
+            "Cookie: sessionid=FakeSess0123456789abcdef; theme=dark\n"
+            "TOTP_SEED: JBSWY3DPEHPK3PXP\n"
+            "WALLET_MNEMONIC: fake word list here one two three\n"
+            "ADMIN_PIN: 482913\n"
+            "OTP_SECRET: FAKEOTPSECRET234\n",
+            "FakePass1234", "FakeSigning0123456789ABC", "FakeHmac0123456789abcDEF",
+            "FakeSess0123456789abcdef", "JBSWY3DPEHPK3PXP", "fake word list", "482913", "FAKEOTPSECRET234")
+        self.assertIn("BASIC_AUTH:", out)
+
+    def test_new_key_names_do_not_mangle_urls_and_flags(self):
+        text = ("AUTH_URL: https://auth.example.com/login\n"
+                "AUTH_ENABLED: true\n"
+                "SPINNER_STYLE: dots\n"
+                "OAUTH_REDIRECT_URI: https://app.example.com/callback\n")
+        self.assertEqual(redact(text), text)
+
+    def test_new_key_names_common_non_secrets(self):
+        text = ("RANDOM_SEED: 42\n"
+                "faker_seed: 1234\n"
+                'pin: "1.2.3"\n'
+                "cookie: req.cookies\n"
+                "OTP_ENABLED: true\n"
+                "SIGNING_ALGORITHM: RS256\n")
+        self.assertEqual(redact(text), text)
+
+    def test_pgp_private_key_block(self):
+        self.assertMasked("-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFakeFakeFake\n"
+                          "-----END PGP PRIVATE KEY BLOCK-----", "lQOYBFakeFakeFake")
+
+    def test_more_token_prefixes(self):
+        toks = ["npm_" + "FakeFakeFake0123456789abcdefGHIJKLmnop",
+                "SG." + "FakeFakeFake012345" + "." + "FakeFakeFakeFake0123456789abcdefghij",
+                "hf_" + "FakeFakeFake0123456789abcdefGHIJKLmn",
+                "GOCSPX-" + "FakeFakeFake0123456789ab",
+                "shpat_" + "0123456789abcdef0123456789abcdef",
+                "dckr_pat_" + "FakeFakeFake0123456789abc",
+                "xoxe-" + "1-FakeFakeFake0123456789",
+                "glrt-" + "FakeFakeFake0123456789ab",
+                "dop_v1_" + "0123456789abcdef" * 4,
+                "ATATT" + "3xFfGF0FakeFakeFake0123456789"]
+        self.assertMasked("\n".join(f"token{i} {t}" for i, t in enumerate(toks)), *toks)
+
+    def test_prefix_lookalikes_in_words_untouched(self):
+        text = "see npm_modules_cache and the SG.config file; hf_mode on\n"
+        self.assertEqual(redact(text), text)
+
+
 def run_hook(payload, state_dir):
     env = dict(os.environ, SECRET_REDACT_STATE_DIR=state_dir)
     p = subprocess.run([sys.executable, "-I", str(HOOK)], input=json.dumps(payload),

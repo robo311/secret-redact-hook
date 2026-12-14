@@ -12,14 +12,15 @@ cd secret-redact-hook
 sh install.sh
 ```
 
-The installer:
-1. finds a `python3` (Homebrew, or Apple's from `xcode-select --install`)
-2. runs the self-tests
-3. adds two hook entries to `~/.claude/settings.json`, keeping your other settings and writing a backup first
+The installer first explains what it will do, then asks two questions:
+1. **Install the redaction hook?** It finds a `python3` (Homebrew, or Apple's from `xcode-select --install`), runs the self-tests, and adds two hook entries to `~/.claude/settings.json`. Your other settings are kept and a backup is written first.
+2. **Hard-block `.env` files? (optional)** This adds Claude Code permission deny rules for `.env`, `.env.local`, `.env.prod`, `.env.production` and `.env.stage` at any folder depth, so Claude can't read or edit them at all. Templates such as `.env.example` stay readable.
 
 It takes effect immediately.
 
-To uninstall: `sh ~/.claude/hooks/secret-redact/uninstall.sh`
+For scripted setups, skip the questions with `sh install.sh --yes`, and add `--block-env` to include the `.env` block.
+
+To uninstall: `sh ~/.claude/hooks/secret-redact/uninstall.sh`. This removes the hook and only the deny rules the installer added; rules you already had are kept.
 
 ## What it does
 
@@ -27,13 +28,19 @@ To uninstall: `sh ~/.claude/hooks/secret-redact/uninstall.sh`
 |---|---|
 | `APP_ENV: "prod"` | Unchanged |
 | `DB_PASSWORD`, `*_PASS`, `*PRIVATE*` keys | The value fully replaced by a "redacted" placeholder |
-| `*_KEY`, `*_TOKEN`, `*_SECRET` keys | A placeholder that keeps only the last 4 characters |
+| `*COOKIE*`, `*MNEMONIC*` keys, or a `user:pass` value | The value fully replaced |
+| `*_KEY`, `*_TOKEN`, `*_SECRET`, `*AUTH*`, `*SIGNING*`, `*HMAC*`, `*SEED*`, `*PIN*`, `*OTP*` keys | A placeholder that keeps only the last 4 characters, if the value looks like a credential |
 
 It also catches these anywhere, whatever the key name:
-- PEM private keys and JWTs
+- PEM, OpenSSH and PGP private keys, and JWTs
 - `Bearer …` tokens
 - `user:pass@` in URLs
-- common token formats (`ghp_`, `glpat-`, `sk-`, `AKIA…`)
+- every value under `data:` / `stringData:` in Kubernetes `kind: Secret` manifests
+- Docker `config.json` auth
+- Azure `AccountKey=` / `SharedAccessKey=` connection strings and SAS `sig=`
+- `Password=` in connection strings
+- Slack, Discord and Teams webhook URLs
+- common token formats: GitHub, GitLab, OpenAI/Anthropic `sk-`, AWS, Google, Stripe, Slack, npm, SendGrid, Hugging Face, Shopify, Docker Hub, DigitalOcean, Atlassian
 
 It understands YAML, `.env`, JSON, PHP arrays and `key = "value"` in code, and covers the Read, Grep, Bash and Edit/Write tools.
 
